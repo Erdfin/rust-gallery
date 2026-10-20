@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#080c18"/>
+      <stop offset="0.6" stop-color="#1c2b46"/>
+      <stop offset="1" stop-color="#e9b45c"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff3cf"/>
+      <stop offset="0.5" stop-color="#ebbe66"/>
+      <stop offset="1" stop-color="#ebbe66" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1600" height="1000" fill="url(#sky)"/>
+  <circle cx="1120" cy="620" r="290" fill="url(#sun)" opacity="0.9"/>
+  <circle cx="1120" cy="620" r="105" fill="#fff1c5"/>
+  <path d="M0 790 L250 650 L410 720 L640 560 L870 710 L1080 600 L1310 740 L1600 610 L1600 1000 L0 1000 Z" fill="#0a0e17" opacity="0.92"/>
+  <path d="M0 860 L210 760 L390 820 L620 700 L840 820 L1040 740 L1270 850 L1600 760 L1600 1000 L0 1000 Z" fill="#05070c"/>
+  <g fill="#f5e6c4" opacity="0.65">
+    <circle cx="180" cy="170" r="2"/><circle cx="320" cy="240" r="1.5"/><circle cx="520" cy="120" r="2"/>
+    <circle cx="710" cy="210" r="1.2"/><circle cx="940" cy="140" r="1.8"/><circle cx="1320" cy="190" r="1.5"/>
+    <circle cx="1460" cy="320" r="2"/><circle cx="390" cy="400" r="1.2"/><circle cx="1210" cy="280" r="1.4"/>
+  </g>
+  <text x="110" y="160" fill="#f4ead3" font-family="Segoe UI, sans-serif" font-size="54" font-weight="600" letter-spacing="12">LUMEN</text>
+  <text x="114" y="208" fill="#e9b45c" font-family="Segoe UI, sans-serif" font-size="20" letter-spacing="8">VECTOR STUDY 01</text>
+</svg>
