@@ -288,6 +288,157 @@ pub enum LoadedImage {
     Animated(Vec<AnimationFrame>),
 }
 
+pub struct ViewerImage {
+    pub image: LoadedImage,
+    pub source_size: (u32, u32),
+}
+
+#[derive(Clone)]
+pub struct DetailTile {
+    pub image: ColorImage,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct DetailImage {
+    pub width: u32,
+    pub height: u32,
+    pub tiles: Vec<DetailTile>,
+}
+
+pub enum DetailMessage {
+    Loaded {
+        path: PathBuf,
+        generation: u64,
+        result: Result<DetailImage, String>,
+    },
+}
+
+pub struct PreviewImage {
+    pub image: ColorImage,
+    pub source_size: (u32, u32),
+}
+
+pub enum PreviewMessage {
+    Loaded {
+        path: PathBuf,
+        generation: u64,
+        result: Result<PreviewImage, String>,
+    },
+}
+
+pub struct PreviewLoader {
+    sender: Sender<PreviewMessage>,
+    receiver: Receiver<PreviewMessage>,
+    ctx: egui::Context,
+}
+
+impl PreviewLoader {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            sender,
+            receiver,
+            ctx: ctx.clone(),
+        }
+    }
+
+    pub fn request(&self, path: PathBuf, kind: MediaKind, generation: u64) {
+        let sender = self.sender.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = load_preview(&path, kind).map_err(|error| error.to_string());
+            let _ = sender.send(PreviewMessage::Loaded {
+                path,
+                generation,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn poll(&self) -> Vec<PreviewMessage> {
+        let mut out = Vec::new();
+        while let Ok(message) = self.receiver.try_recv() {
+            out.push(message);
+        }
+        out
+    }
+}
+
+fn load_preview(path: &Path, kind: MediaKind) -> Result<PreviewImage> {
+    match kind {
+        MediaKind::Svg => {
+            let (image, source_size) = render_svg(path, 2560)?;
+            Ok(PreviewImage { image, source_size })
+        }
+        MediaKind::Gif => {
+            let (image, source_size) = load_static(path, 2560)?;
+            Ok(PreviewImage { image, source_size })
+        }
+        MediaKind::Image => match load_static(path, 2560) {
+            Ok((image, source_size)) => Ok(PreviewImage { image, source_size }),
+            Err(_) => {
+                let frame = extract_frame(path, 0.0, 2560)?;
+                let source_size = (frame.width(), frame.height());
+                Ok(PreviewImage {
+                    image: fit_image(frame, 2560),
+                    source_size,
+                })
+            }
+        },
+        MediaKind::Video => {
+            let frame = extract_frame(path, 0.5, 2560)?;
+            let source_size = (frame.width(), frame.height());
+            Ok(PreviewImage {
+                image: fit_image(frame, 2560),
+                source_size,
+            })
+        }
+    }
+}
+
+pub struct DetailLoader {
+    sender: Sender<DetailMessage>,
+    receiver: Receiver<DetailMessage>,
+    ctx: egui::Context,
+}
+
+impl DetailLoader {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            sender,
+            receiver,
+            ctx: ctx.clone(),
+        }
+    }
+
+    pub fn request(&self, path: PathBuf, generation: u64) {
+        let sender = self.sender.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = load_detail(&path).map_err(|error| error.to_string());
+            let _ = sender.send(DetailMessage::Loaded {
+                path,
+                generation,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn poll(&self) -> Vec<DetailMessage> {
+        let mut out = Vec::new();
+        while let Ok(message) = self.receiver.try_recv() {
+            out.push(message);
+        }
+        out
+    }
+}
+
 impl LoadedImage {
     pub fn is_animated(&self) -> bool {
         matches!(self, Self::Animated(frames) if frames.len() > 1)
@@ -325,7 +476,7 @@ pub enum ViewerMessage {
     Loaded {
         path: PathBuf,
         generation: u64,
-        result: Result<LoadedImage, String>,
+        result: Result<ViewerImage, String>,
     },
 }
 
@@ -351,15 +502,26 @@ impl ViewerLoader {
         thread::spawn(move || {
             let result = match kind {
                 MediaKind::Svg => render_svg(&path, 2560)
-                    .map(|(image, _)| LoadedImage::Static(image))
+                    .map(|(image, source_size)| ViewerImage {
+                        image: LoadedImage::Static(image),
+                        source_size,
+                    })
                     .map_err(|error| error.to_string()),
                 MediaKind::Gif => load_gif(&path, 1600),
                 MediaKind::Video => Err("Video is handled by the video player.".to_owned()),
                 MediaKind::Image => load_static(&path, 2560)
-                    .map(|(image, _)| LoadedImage::Static(image))
+                    .map(|(image, source_size)| ViewerImage {
+                        image: LoadedImage::Static(image),
+                        source_size,
+                    })
                     .or_else(|_| {
-                        extract_frame(&path, 0.0, 2560)
-                            .map(|frame| LoadedImage::Static(fit_image(frame, 2560)))
+                        extract_frame(&path, 0.0, 2560).map(|frame| {
+                            let source_size = (frame.width(), frame.height());
+                            ViewerImage {
+                                image: LoadedImage::Static(fit_image(frame, 2560)),
+                                source_size,
+                            }
+                        })
                     })
                     .map_err(|error| error.to_string()),
             };
@@ -382,7 +544,7 @@ impl ViewerLoader {
     }
 }
 
-fn load_gif(path: &Path, max_dim: u32) -> Result<LoadedImage, String> {
+fn load_gif(path: &Path, max_dim: u32) -> Result<ViewerImage, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))
         .map_err(|error| error.to_string())?;
@@ -390,6 +552,7 @@ fn load_gif(path: &Path, max_dim: u32) -> Result<LoadedImage, String> {
     let mut frames: Vec<AnimationFrame> = Vec::new();
     let mut total_bytes = 0usize;
     let mut target_size: Option<(u32, u32)> = None;
+    let mut source_size = (0, 0);
 
     for frame in decoder.into_frames() {
         let frame = match frame {
@@ -403,6 +566,9 @@ fn load_gif(path: &Path, max_dim: u32) -> Result<LoadedImage, String> {
 
         let buffer = frame.into_buffer();
         let (width, height) = buffer.dimensions();
+        if source_size == (0, 0) {
+            source_size = (width, height);
+        }
         let size = *target_size.get_or_insert_with(|| {
             let scale = (max_dim as f32 / width.max(height) as f32).min(1.0);
             (
@@ -438,10 +604,73 @@ fn load_gif(path: &Path, max_dim: u32) -> Result<LoadedImage, String> {
         return Err("No frames could be decoded.".to_owned());
     }
     if frames.len() == 1 {
-        return Ok(LoadedImage::Static(frames.remove(0).image));
+        return Ok(ViewerImage {
+            image: LoadedImage::Static(frames.remove(0).image),
+            source_size,
+        });
     }
 
-    Ok(LoadedImage::Animated(frames))
+    Ok(ViewerImage {
+        image: LoadedImage::Animated(frames),
+        source_size,
+    })
+}
+
+const MAX_DETAIL_PIXELS: u64 = 72_000_000;
+const DETAIL_TILE_SIZE: u32 = 2048;
+
+fn load_detail(path: &Path) -> Result<DetailImage> {
+    let reader = image::ImageReader::open(path)
+        .with_context(|| format!("Could not open {}", path.display()))?
+        .with_guessed_format()
+        .context("Could not identify the image format")?;
+    let mut decoder = reader.into_decoder().context("Could not decode image")?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dynamic = DynamicImage::from_decoder(decoder).context("Could not decode image")?;
+    dynamic.apply_orientation(orientation);
+
+    let mut width = dynamic.width();
+    let mut height = dynamic.height();
+    let pixels = width as u64 * height as u64;
+    if pixels > MAX_DETAIL_PIXELS {
+        let scale = (MAX_DETAIL_PIXELS as f64 / pixels as f64).sqrt();
+        width = ((width as f64 * scale).round() as u32).max(1);
+        height = ((height as f64 * scale).round() as u32).max(1);
+        dynamic = dynamic.resize(width, height, image::imageops::FilterType::Lanczos3);
+    }
+
+    let rgba = dynamic.to_rgba8();
+    let mut tiles = Vec::new();
+    let mut y = 0;
+    while y < height {
+        let tile_height = DETAIL_TILE_SIZE.min(height - y);
+        let mut x = 0;
+        while x < width {
+            let tile_width = DETAIL_TILE_SIZE.min(width - x);
+            let crop = image::imageops::crop_imm(&rgba, x, y, tile_width, tile_height);
+            let image = crop.to_image();
+            tiles.push(DetailTile {
+                image: ColorImage::from_rgba_unmultiplied(
+                    [tile_width as usize, tile_height as usize],
+                    image.as_raw(),
+                ),
+                x,
+                y,
+                width: tile_width,
+                height: tile_height,
+            });
+            x += DETAIL_TILE_SIZE;
+        }
+        y += DETAIL_TILE_SIZE;
+    }
+
+    Ok(DetailImage {
+        width,
+        height,
+        tiles,
+    })
 }
 
 pub fn decode_video_frame(data: &[u8], width: u32, height: u32) -> Option<ColorImage> {
@@ -453,4 +682,31 @@ pub fn decode_video_frame(data: &[u8], width: u32, height: u32) -> Option<ColorI
         [width as usize, height as usize],
         data,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn detail_loader_tiles_a_large_image_without_losing_dimensions() {
+        let path =
+            std::env::temp_dir().join(format!("lumen-detail-test-{}.png", std::process::id()));
+        let image = RgbaImage::from_pixel(3000, 2200, Rgba([90, 120, 150, 255]));
+        image.save(&path).expect("save test image");
+
+        let detail = load_detail(&path).expect("load detail");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(detail.width, 3000);
+        assert_eq!(detail.height, 2200);
+        assert_eq!(detail.tiles.len(), 4);
+        assert_eq!(
+            (detail.tiles[0].width, detail.tiles[0].height),
+            (2048, 2048)
+        );
+        assert_eq!((detail.tiles[3].x, detail.tiles[3].y), (2048, 2048));
+        assert_eq!((detail.tiles[3].width, detail.tiles[3].height), (952, 152));
+    }
 }

@@ -9,6 +9,8 @@ A native Windows gallery and video viewer written in Rust. No WebView, no embedd
 - **One library for everything.** JPG, JPEG, PNG, APNG, WebP, GIF, SVG, BMP, TIFF, ICO, TGA, PNM, QOI, DDS, HDR, EXR, AVIF, HEIC and HEIF. Video: MP4, M4V, MOV, MKV, WebM, AVI, WMV, FLV, MPG, MPEG, TS, M2TS, OGV, 3GP, ASF, VOB and more through FFmpeg.
 - **Fast thumbnail grid** with background decoding, search, name/date/type/size sorting, optional recursive folders, and native folder picking or drag-and-drop.
 - **Image viewer** with fit-to-window, wheel zoom, drag-to-pan, EXIF orientation, transparency checkerboard, and animated GIF playback.
+- **Full-resolution large-image detail:** images larger than the preview cache are decoded into 2048 px tiles in the background and swapped in as you zoom, so very large or very tall images stay sharp.
+- **Continuous vertical navigation:** toggle with `V` or the **Vertical** pill to replace discrete page turns with a free-scrolling vertical strip. It keeps the current zoom and wraps infinitely in both directions, with no page snapping or hard item changes.
 - **SVG viewer** rendering vector files at screen resolution, with system-font text.
 - **Real video playback** with separate gallery navigation and video seeking.
 - **Video transport controls:** play/pause, click/drag scrubber, ±10 s and ±30 s buttons, keyboard seeking, frame stepping, loop forever, and mute.
@@ -101,6 +103,8 @@ These always change gallery items. They never seek video.
 | `Home` / `End` | First / last item |
 | `Esc` | Back to gallery |
 
+Up/down are reserved for image movement inside the viewer, not item navigation.
+
 ### Viewer — video
 
 | Key | Action |
@@ -120,17 +124,23 @@ The same actions are available as on-screen buttons, so the app is fully usable 
 
 | Key | Action |
 |---|---|
-| Mouse wheel | Zoom |
-| Drag | Pan |
+| Mouse wheel | Zoom (normal mode) / scroll (vertical mode) |
+| Drag | Pan, or scroll pages in vertical mode |
 | Double-click | Reset zoom |
 | `+` / `-` | Zoom |
 | `0` | Reset zoom |
+| `↑` / `↓` | Pan when zoomed / scroll one wheel-notch in vertical mode |
+| `Page Up` / `Page Down` | Pan or scroll a larger step |
+| `V` or the **Vertical** pill | Toggle continuous vertical navigation |
 | `P` or `Space` | Pause / resume an animated GIF |
+
+Vertical mode is a navigation mode, not a zoom mode. It preserves the current zoom and lays the images into one continuous free-scrolling strip, wrapping from the last image back to the first (and the first back to the last). Scrolling is not snapped to page boundaries. Use the mouse wheel, drag, `↑`/`↓`, or `Page Up`/`Page Down` to move. `Ctrl+wheel` still zooms.
 
 ## How it is built
 
 - `eframe` / `egui` with the OpenGL backend — native window and immediate-mode UI
 - `image` — raster decoding, EXIF orientation, GIF animation
+- Background detail loader — full-resolution decoding split into 2048 px GPU tiles
 - `resvg` / `usvg` — SVG rendering with cached system fonts
 - `ffmpeg` / `ffprobe` — video decode, video thumbnails, audio stream extraction
 - `cpal` — native Windows audio output, with a streaming ring buffer so long videos do not get fully loaded into memory
@@ -144,4 +154,5 @@ Video audio is decoded to 48 kHz stereo f32 by FFmpeg, buffered in a small ring,
 - Video decoding depends on the installed FFmpeg build and its codecs.
 - Animated WebP is shown from its first frame; animated GIF is fully supported.
 - Video is decoded on the CPU and scaled to at most 1280 px on its long edge for smooth playback.
+- Full-resolution image detail is capped at 72 megapixels to keep memory use bounded; larger images are downscaled to that cap before tiling.
 - Folder scanning is synchronous for very large directories; thumbnails decode in the background.
