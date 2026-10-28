@@ -25,7 +25,10 @@ A native Windows gallery and video viewer written in Rust. No WebView, no embedd
 
 - Windows 10 or 11
 - Rust 1.85+ with the MSVC toolchain
+- OpenGL 3.3 support (normal GPU drivers satisfy this)
 - **FFmpeg** (`ffmpeg.exe` and `ffprobe.exe`) for video and exotic still formats
+
+The release executable statically links the MSVC runtime, so it does **not** require the Visual C++ Redistributable on the target machine.
 
 FFmpeg is intentionally not bundled. Put `ffmpeg.exe` and `ffprobe.exe` in one of these places:
 
@@ -73,6 +76,16 @@ A small demo library is included:
 ```powershell
 cargo run -- demo
 ```
+
+### Startup troubleshooting
+
+If the app fails before showing a window, it now displays a native error dialog instead of exiting silently and appends diagnostics to:
+
+```text
+%LOCALAPPDATA%\LumenGallery\startup.log
+```
+
+The log also records a normal startup. On virtual machines and Remote Desktop sessions, make sure hardware OpenGL 3.3 is available; Microsoft's fallback OpenGL implementation is not sufficient. A machine with current GPU drivers works normally.
 
 ## Controls
 
