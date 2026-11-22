@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -123,7 +124,14 @@ pub struct MediaMeta {
     pub has_audio: bool,
 }
 
-pub fn scan_folder(root: &Path, recursive: bool) -> Result<Vec<MediaItem>> {
+/// Scans `root` for media. `found` is bumped for every item so the UI can show
+/// progress; setting `cancel` stops the walk early (the result is then discarded).
+pub fn scan_folder(
+    root: &Path,
+    max_depth: usize,
+    found: &AtomicUsize,
+    cancel: &AtomicBool,
+) -> Result<Vec<MediaItem>> {
     if root.is_file() {
         return Ok(MediaItem::new(root.to_path_buf()).into_iter().collect());
     }
@@ -132,7 +140,8 @@ pub fn scan_folder(root: &Path, recursive: bool) -> Result<Vec<MediaItem>> {
         bail!("That folder no longer exists.");
     }
 
-    let depth = if recursive { 24 } else { 1 };
+    // Depth 1 = only the folder itself; each extra level is one more subfolder level.
+    let depth = max_depth.max(1);
     let walker = WalkDir::new(root)
         .follow_links(false)
         .max_depth(depth)
@@ -143,11 +152,15 @@ pub fn scan_folder(root: &Path, recursive: bool) -> Result<Vec<MediaItem>> {
     let mut skipped = 0usize;
 
     for entry in walker {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Scan cancelled.");
+        }
         match entry {
             Ok(entry) => {
                 if entry.file_type().is_file() {
                     if let Some(item) = MediaItem::new(entry.into_path()) {
                         items.push(item);
+                        found.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -186,11 +199,8 @@ fn should_visit(entry: &DirEntry) -> bool {
 pub fn sort_items(items: &mut [MediaItem], mode: SortMode) {
     items.sort_by(|a, b| {
         let primary = match mode {
-            SortMode::Name => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.name.cmp(&b.name)),
+            // Compare folder by folder, so recursive scans keep directory order.
+            SortMode::Name => compare_paths(&a.path, &b.path),
             SortMode::Modified => b.modified.cmp(&a.modified),
             SortMode::Type => kind_rank(a.kind).cmp(&kind_rank(b.kind)).then_with(|| {
                 a.name
@@ -206,6 +216,27 @@ pub fn sort_items(items: &mut [MediaItem], mode: SortMode) {
                 .cmp(&b.path.to_string_lossy().to_ascii_lowercase())
         })
     });
+}
+
+/// Case-insensitive, component-wise path ordering: `a\\z.jpg` < `b\\a.jpg`, and a
+/// folder's contents stay together regardless of separator characters.
+fn compare_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let lower = |c: std::path::Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let mut left = a.components();
+    let mut right = b.components();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(x), Some(y)) => {
+                let ordering = lower(x).cmp(&lower(y)).then_with(|| x.cmp(&y));
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
 }
 
 fn kind_rank(kind: MediaKind) -> u8 {
@@ -462,4 +493,20 @@ fn find_tool(name: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_paths;
+    use std::cmp::Ordering;
+    use std::path::Path;
+
+    #[test]
+    fn name_sort_keeps_directory_order() {
+        let less = |a: &str, b: &str| compare_paths(Path::new(a), Path::new(b)) == Ordering::Less;
+        assert!(less("root/a/z.jpg", "root/b/a.jpg"));
+        assert!(less("root/A/2.jpg", "root/b/1.jpg"));
+        assert!(less("root/a b/x.jpg", "root/ab/x.jpg"));
+        assert!(less("root/a.jpg", "root/B.jpg"));
+    }
 }

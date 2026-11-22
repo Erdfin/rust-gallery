@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -10,9 +11,10 @@ use egui::ColorImage;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder};
 
 use crate::media::{ffmpeg_path, hidden_command, probe_video, MediaKind, MediaMeta};
+use crate::thumb_cache;
 
-const MAX_ANIMATION_FRAMES: usize = 400;
-const MAX_ANIMATION_BYTES: usize = 220 * 1024 * 1024;
+const MAX_ANIMATION_FRAMES: usize = 5000;
+const MAX_ANIMATION_BYTES: usize = 2048 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ThumbRequest {
@@ -28,9 +30,22 @@ pub struct ThumbResult {
     pub meta: Option<MediaMeta>,
 }
 
+/// Shared job queue for thumbnail workers. Jobs are taken newest-first so the
+/// tiles currently on screen load before ones the user has scrolled past.
+struct ThumbQueue {
+    jobs: Mutex<ThumbJobs>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct ThumbJobs {
+    queue: VecDeque<ThumbRequest>,
+    generation: u64,
+    closed: bool,
+}
+
 pub struct ThumbLoader {
-    senders: Vec<Sender<ThumbRequest>>,
-    next_worker: usize,
+    shared: Arc<ThumbQueue>,
     results: Receiver<ThumbResult>,
     pending: HashSet<PathBuf>,
 }
@@ -38,51 +53,83 @@ pub struct ThumbLoader {
 impl ThumbLoader {
     pub fn new(ctx: &egui::Context, workers: usize) -> Self {
         let (result_tx, results) = mpsc::channel();
-        let mut senders = Vec::new();
+        thumb_cache::spawn_prune();
+        let shared = Arc::new(ThumbQueue {
+            jobs: Mutex::new(ThumbJobs::default()),
+            ready: Condvar::new(),
+        });
 
         for index in 0..workers.max(1) {
-            let (job_tx, job_rx) = mpsc::channel::<ThumbRequest>();
+            let shared = Arc::clone(&shared);
             let result_tx = result_tx.clone();
             let ctx = ctx.clone();
             thread::Builder::new()
                 .name(format!("lumen-thumb-{index}"))
-                .spawn(move || {
-                    while let Ok(request) = job_rx.recv() {
-                        let result = make_thumbnail(&request);
-                        if result_tx.send(result).is_err() {
-                            break;
+                .spawn(move || loop {
+                    let request = {
+                        let mut jobs = shared.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if jobs.closed {
+                                return;
+                            }
+                            if let Some(request) = jobs.queue.pop_back() {
+                                break request;
+                            }
+                            jobs = shared.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
-                        ctx.request_repaint();
+                    };
+                    let result = make_thumbnail(&request);
+                    if result_tx.send(result).is_err() {
+                        return;
                     }
+                    ctx.request_repaint();
                 })
                 .ok();
-            senders.push(job_tx);
         }
 
         Self {
-            senders,
-            next_worker: 0,
+            shared,
             results,
             pending: HashSet::new(),
         }
     }
 
+    /// Default worker count: most of the machine's cores, since decoding is CPU-bound.
+    pub fn default_workers() -> usize {
+        thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(4)
+            .clamp(2, 12)
+    }
+
     pub fn request(&mut self, path: PathBuf, kind: MediaKind, generation: u64) {
+        let mut jobs = self.shared.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.generation != generation {
+            // A new folder or filter: drop work that is no longer wanted.
+            for stale in jobs.queue.drain(..) {
+                self.pending.remove(&stale.path);
+            }
+            jobs.generation = generation;
+        }
         if self.pending.contains(&path) {
+            // Still queued? Move it to the front of the line (it is on screen again).
+            if let Some(position) = jobs.queue.iter().position(|job| job.path == path) {
+                if position + 1 != jobs.queue.len() {
+                    if let Some(job) = jobs.queue.remove(position) {
+                        jobs.queue.push_back(job);
+                    }
+                }
+            }
             return;
         }
-        let Some(sender) = self.senders.get(self.next_worker) else {
-            return;
-        };
-        self.next_worker = (self.next_worker + 1) % self.senders.len().max(1);
-        let request = ThumbRequest {
+        jobs.queue.push_back(ThumbRequest {
             path: path.clone(),
             kind,
             generation,
-        };
-        if sender.send(request).is_ok() {
-            self.pending.insert(path);
-        }
+        });
+        self.pending.insert(path);
+        drop(jobs);
+        self.shared.ready.notify_one();
     }
 
     pub fn poll(&mut self) -> Vec<ThumbResult> {
@@ -95,8 +142,26 @@ impl ThumbLoader {
     }
 }
 
+impl Drop for ThumbLoader {
+    fn drop(&mut self) {
+        let mut jobs = self.shared.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.closed = true;
+        jobs.queue.clear();
+        drop(jobs);
+        self.shared.ready.notify_all();
+    }
+}
+
 fn make_thumbnail(request: &ThumbRequest) -> ThumbResult {
-    match thumbnail_for(&request.path, request.kind) {
+    let cached = thumb_cache::load(&request.path, request.kind).map(Ok);
+    let made = cached.unwrap_or_else(|| {
+        let made = thumbnail_for(&request.path, request.kind);
+        if let Ok((image, meta)) = &made {
+            thumb_cache::store(&request.path, request.kind, image, meta);
+        }
+        made
+    });
+    match made {
         Ok((image, meta)) => ThumbResult {
             path: request.path.clone(),
             generation: request.generation,
@@ -167,6 +232,14 @@ fn thumbnail_for(path: &Path, kind: MediaKind) -> Result<(ColorImage, MediaMeta)
 }
 
 pub fn load_static(path: &Path, max_dim: u32) -> Result<(ColorImage, (u32, u32))> {
+    let dynamic = decode_static(path)?;
+    let dimensions = (dynamic.width(), dynamic.height());
+    let image = fit_image(dynamic, max_dim);
+    Ok((image, dimensions))
+}
+
+/// Decodes the first frame of an image at full size, with EXIF orientation applied.
+fn decode_static(path: &Path) -> Result<DynamicImage> {
     let reader = image::ImageReader::open(path)
         .with_context(|| format!("Could not open {}", path.display()))?
         .with_guessed_format()
@@ -178,10 +251,7 @@ pub fn load_static(path: &Path, max_dim: u32) -> Result<(ColorImage, (u32, u32))
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut dynamic = DynamicImage::from_decoder(decoder).context("Could not decode image")?;
     dynamic.apply_orientation(orientation);
-
-    let dimensions = (dynamic.width(), dynamic.height());
-    let image = fit_image(dynamic, max_dim);
-    Ok((image, dimensions))
+    Ok(dynamic)
 }
 
 fn fit_image(image: DynamicImage, max_dim: u32) -> ColorImage {
@@ -190,6 +260,14 @@ fn fit_image(image: DynamicImage, max_dim: u32) -> ColorImage {
     let target_w = (width as f32 * scale).round().max(1.0) as u32;
     let target_h = (height as f32 * scale).round().max(1.0) as u32;
     let resized = if scale < 1.0 {
+        // Lanczos3 on a full-size photo is very slow. For big reductions, first
+        // shrink with the fast box-sampling `thumbnail` to ~2x the target, then
+        // finish with a high-quality filter on the much smaller image.
+        let image = if scale < 0.5 {
+            image.thumbnail(target_w * 2, target_h * 2)
+        } else {
+            image
+        };
         image.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3)
     } else {
         image
@@ -250,22 +328,20 @@ pub fn extract_frame(path: &Path, time: f64, max_dim: u32) -> Result<DynamicImag
          or place ffmpeg.exe next to this app.",
     )?;
 
-    let filter = format!(
-        "scale={}:{}:force_original_aspect_ratio=decrease",
-        max_dim.max(32),
-        max_dim.max(32)
-    );
     let mut command = hidden_command(&ffmpeg);
     if time > 0.001 {
         command.arg("-ss").arg(format!("{time:.3}"));
     }
+    command.arg("-i").arg(path).arg("-frames:v").arg("1");
+    // max_dim 0 = native resolution.
+    if max_dim > 0 {
+        command.arg("-vf").arg(format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease",
+            max_dim.max(32),
+            max_dim.max(32)
+        ));
+    }
     let output = command
-        .arg("-i")
-        .arg(path)
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-vf")
-        .arg(filter)
         .arg("-f")
         .arg("image2pipe")
         .arg("-vcodec")
@@ -284,8 +360,12 @@ pub fn extract_frame(path: &Path, time: f64, max_dim: u32) -> Result<DynamicImag
 
 #[derive(Clone)]
 pub enum LoadedImage {
+    /// A single frame, held at its native resolution.
     Static(ColorImage),
+    /// Every frame at its native resolution.
     Animated(Vec<AnimationFrame>),
+    /// A still image drawn from the app's full-resolution tile cache.
+    Still,
 }
 
 pub struct ViewerImage {
@@ -293,6 +373,10 @@ pub struct ViewerImage {
     pub source_size: (u32, u32),
 }
 
+/// One GPU texture of a full-resolution image. The texture holds the core region
+/// (`x`, `y`, `width`, `height` in image pixels) plus up to `TILE_PAD` pixels of
+/// its neighbours on each side, so linear filtering and mipmaps sample real
+/// neighbouring pixels at tile edges instead of showing seams.
 #[derive(Clone)]
 pub struct DetailTile {
     pub image: ColorImage,
@@ -300,11 +384,20 @@ pub struct DetailTile {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// Offset of the core region inside `image`.
+    pub pad_left: u32,
+    pub pad_top: u32,
 }
 
+/// An image split into GPU-sized tiles, always at full resolution.
 pub struct DetailImage {
+    /// Pixel size of the tiled raster.
     pub width: u32,
     pub height: u32,
+    /// Size of the source (for SVGs, the intrinsic size rather than the raster).
+    pub source_size: (u32, u32),
+    /// For SVGs: the longest side the raster was rendered at.
+    pub svg_side: Option<u32>,
     pub tiles: Vec<DetailTile>,
 }
 
@@ -316,90 +409,7 @@ pub enum DetailMessage {
     },
 }
 
-pub struct PreviewImage {
-    pub image: ColorImage,
-    pub source_size: (u32, u32),
-}
-
-pub enum PreviewMessage {
-    Loaded {
-        path: PathBuf,
-        generation: u64,
-        result: Result<PreviewImage, String>,
-    },
-}
-
-pub struct PreviewLoader {
-    sender: Sender<PreviewMessage>,
-    receiver: Receiver<PreviewMessage>,
-    ctx: egui::Context,
-}
-
-impl PreviewLoader {
-    pub fn new(ctx: &egui::Context) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        Self {
-            sender,
-            receiver,
-            ctx: ctx.clone(),
-        }
-    }
-
-    pub fn request(&self, path: PathBuf, kind: MediaKind, generation: u64) {
-        let sender = self.sender.clone();
-        let ctx = self.ctx.clone();
-        thread::spawn(move || {
-            let result = load_preview(&path, kind).map_err(|error| error.to_string());
-            let _ = sender.send(PreviewMessage::Loaded {
-                path,
-                generation,
-                result,
-            });
-            ctx.request_repaint();
-        });
-    }
-
-    pub fn poll(&self) -> Vec<PreviewMessage> {
-        let mut out = Vec::new();
-        while let Ok(message) = self.receiver.try_recv() {
-            out.push(message);
-        }
-        out
-    }
-}
-
-fn load_preview(path: &Path, kind: MediaKind) -> Result<PreviewImage> {
-    match kind {
-        MediaKind::Svg => {
-            let (image, source_size) = render_svg(path, 2560)?;
-            Ok(PreviewImage { image, source_size })
-        }
-        MediaKind::Gif => {
-            let (image, source_size) = load_static(path, 2560)?;
-            Ok(PreviewImage { image, source_size })
-        }
-        MediaKind::Image => match load_static(path, 2560) {
-            Ok((image, source_size)) => Ok(PreviewImage { image, source_size }),
-            Err(_) => {
-                let frame = extract_frame(path, 0.0, 2560)?;
-                let source_size = (frame.width(), frame.height());
-                Ok(PreviewImage {
-                    image: fit_image(frame, 2560),
-                    source_size,
-                })
-            }
-        },
-        MediaKind::Video => {
-            let frame = extract_frame(path, 0.5, 2560)?;
-            let source_size = (frame.width(), frame.height());
-            Ok(PreviewImage {
-                image: fit_image(frame, 2560),
-                source_size,
-            })
-        }
-    }
-}
-
+/// Loads still media (photos, SVGs, video poster frames) at full resolution.
 pub struct DetailLoader {
     sender: Sender<DetailMessage>,
     receiver: Receiver<DetailMessage>,
@@ -416,11 +426,16 @@ impl DetailLoader {
         }
     }
 
-    pub fn request(&self, path: PathBuf, generation: u64) {
+    /// `svg_side` is the longest side to rasterize an SVG at (ignored for rasters).
+    pub fn request(&self, path: PathBuf, kind: MediaKind, generation: u64, svg_side: u32) {
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
+        let tile_size = (ctx.input(|input| input.max_texture_side) as u32)
+            .clamp(512, MAX_TILE_SIZE + 2 * TILE_PAD)
+            - 2 * TILE_PAD;
         thread::spawn(move || {
-            let result = load_detail(&path).map_err(|error| error.to_string());
+            let result =
+                load_full(&path, kind, svg_side, tile_size).map_err(|error| error.to_string());
             let _ = sender.send(DetailMessage::Loaded {
                 path,
                 generation,
@@ -446,7 +461,7 @@ impl LoadedImage {
 
     pub fn frame_count(&self) -> usize {
         match self {
-            Self::Static(_) => 1,
+            Self::Static(_) | Self::Still => 1,
             Self::Animated(frames) => frames.len(),
         }
     }
@@ -455,12 +470,13 @@ impl LoadedImage {
         match self {
             Self::Static(image) => (index == 0).then_some(image),
             Self::Animated(frames) => frames.get(index).map(|frame| &frame.image),
+            Self::Still => None,
         }
     }
 
     pub fn delay(&self, index: usize) -> f32 {
         match self {
-            Self::Static(_) => 1.0,
+            Self::Static(_) | Self::Still => 1.0,
             Self::Animated(frames) => frames.get(index).map(|frame| frame.delay).unwrap_or(0.1),
         }
     }
@@ -480,6 +496,8 @@ pub enum ViewerMessage {
     },
 }
 
+/// Loads animated GIFs (all frames, native resolution). Stills go through
+/// `DetailLoader`.
 pub struct ViewerLoader {
     sender: Sender<ViewerMessage>,
     receiver: Receiver<ViewerMessage>,
@@ -496,36 +514,11 @@ impl ViewerLoader {
         }
     }
 
-    pub fn request(&self, path: PathBuf, kind: MediaKind, generation: u64) {
+    pub fn request(&self, path: PathBuf, generation: u64) {
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let result = match kind {
-                MediaKind::Svg => render_svg(&path, 2560)
-                    .map(|(image, source_size)| ViewerImage {
-                        image: LoadedImage::Static(image),
-                        source_size,
-                    })
-                    .map_err(|error| error.to_string()),
-                MediaKind::Gif => load_gif(&path, 1600),
-                MediaKind::Video => Err("Video is handled by the video player.".to_owned()),
-                MediaKind::Image => load_static(&path, 2560)
-                    .map(|(image, source_size)| ViewerImage {
-                        image: LoadedImage::Static(image),
-                        source_size,
-                    })
-                    .or_else(|_| {
-                        extract_frame(&path, 0.0, 2560).map(|frame| {
-                            let source_size = (frame.width(), frame.height());
-                            ViewerImage {
-                                image: LoadedImage::Static(fit_image(frame, 2560)),
-                                source_size,
-                            }
-                        })
-                    })
-                    .map_err(|error| error.to_string()),
-            };
-
+            let result = load_gif(&path);
             let _ = sender.send(ViewerMessage::Loaded {
                 path,
                 generation,
@@ -544,14 +537,13 @@ impl ViewerLoader {
     }
 }
 
-fn load_gif(path: &Path, max_dim: u32) -> Result<ViewerImage, String> {
+fn load_gif(path: &Path) -> Result<ViewerImage, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))
         .map_err(|error| error.to_string())?;
 
     let mut frames: Vec<AnimationFrame> = Vec::new();
     let mut total_bytes = 0usize;
-    let mut target_size: Option<(u32, u32)> = None;
     let mut source_size = (0, 0);
 
     for frame in decoder.into_frames() {
@@ -569,28 +561,14 @@ fn load_gif(path: &Path, max_dim: u32) -> Result<ViewerImage, String> {
         if source_size == (0, 0) {
             source_size = (width, height);
         }
-        let size = *target_size.get_or_insert_with(|| {
-            let scale = (max_dim as f32 / width.max(height) as f32).min(1.0);
-            (
-                (width as f32 * scale).round().max(1.0) as u32,
-                (height as f32 * scale).round().max(1.0) as u32,
-            )
-        });
-
-        let resized = image::imageops::resize(
-            &buffer,
-            size.0,
-            size.1,
-            image::imageops::FilterType::Triangle,
-        );
-        if total_bytes + resized.as_raw().len() > MAX_ANIMATION_BYTES {
+        if total_bytes + buffer.as_raw().len() > MAX_ANIMATION_BYTES {
             break;
         }
-        total_bytes += resized.as_raw().len();
+        total_bytes += buffer.as_raw().len();
         frames.push(AnimationFrame {
             image: ColorImage::from_rgba_unmultiplied(
-                [size.0 as usize, size.1 as usize],
-                resized.as_raw(),
+                [width as usize, height as usize],
+                buffer.as_raw(),
             ),
             delay,
         });
@@ -616,61 +594,125 @@ fn load_gif(path: &Path, max_dim: u32) -> Result<ViewerImage, String> {
     })
 }
 
-const MAX_DETAIL_PIXELS: u64 = 72_000_000;
-const DETAIL_TILE_SIZE: u32 = 2048;
+const MAX_TILE_SIZE: u32 = 4096;
+const TILE_PAD: u32 = 8;
+/// SVGs have no native resolution; rasters are capped so a deep zoom cannot ask
+/// for an unbounded bitmap.
+const SVG_MAX_PIXELS: u64 = 160_000_000;
+const SVG_MAX_SIDE: u32 = 65_536;
 
-fn load_detail(path: &Path) -> Result<DetailImage> {
-    let reader = image::ImageReader::open(path)
-        .with_context(|| format!("Could not open {}", path.display()))?
-        .with_guessed_format()
-        .context("Could not identify the image format")?;
-    let mut decoder = reader.into_decoder().context("Could not decode image")?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut dynamic = DynamicImage::from_decoder(decoder).context("Could not decode image")?;
-    dynamic.apply_orientation(orientation);
-
-    let mut width = dynamic.width();
-    let mut height = dynamic.height();
-    let pixels = width as u64 * height as u64;
-    if pixels > MAX_DETAIL_PIXELS {
-        let scale = (MAX_DETAIL_PIXELS as f64 / pixels as f64).sqrt();
-        width = ((width as f64 * scale).round() as u32).max(1);
-        height = ((height as f64 * scale).round() as u32).max(1);
-        dynamic = dynamic.resize(width, height, image::imageops::FilterType::Lanczos3);
+fn load_full(path: &Path, kind: MediaKind, svg_side: u32, tile_size: u32) -> Result<DetailImage> {
+    match kind {
+        MediaKind::Svg => {
+            let (pixmap, source_size, side) = render_svg_pixmap(path, svg_side)?;
+            let (width, height) = (pixmap.width(), pixmap.height());
+            let rgba = image::RgbaImage::from_raw(width, height, pixmap.take())
+                .ok_or_else(|| anyhow!("SVG raster has an unexpected size"))?;
+            Ok(DetailImage {
+                width,
+                height,
+                source_size,
+                svg_side: Some(side),
+                tiles: tile_rgba(&rgba, tile_size, true),
+            })
+        }
+        MediaKind::Image | MediaKind::Gif => {
+            let rgba = match decode_static(path) {
+                Ok(dynamic) => dynamic.to_rgba8(),
+                Err(primary) => extract_frame(path, 0.0, 0)
+                    .with_context(|| format!("{primary}"))?
+                    .to_rgba8(),
+            };
+            Ok(tiled(rgba, tile_size))
+        }
+        MediaKind::Video => Ok(tiled(extract_frame(path, 0.5, 0)?.to_rgba8(), tile_size)),
     }
+}
 
-    let rgba = dynamic.to_rgba8();
+fn tiled(rgba: image::RgbaImage, tile_size: u32) -> DetailImage {
+    let (width, height) = rgba.dimensions();
+    DetailImage {
+        width,
+        height,
+        source_size: (width, height),
+        svg_side: None,
+        tiles: tile_rgba(&rgba, tile_size, false),
+    }
+}
+
+fn tile_rgba(rgba: &image::RgbaImage, tile_size: u32, premultiplied: bool) -> Vec<DetailTile> {
+    let (width, height) = rgba.dimensions();
     let mut tiles = Vec::new();
     let mut y = 0;
     while y < height {
-        let tile_height = DETAIL_TILE_SIZE.min(height - y);
+        let tile_height = tile_size.min(height - y);
         let mut x = 0;
         while x < width {
-            let tile_width = DETAIL_TILE_SIZE.min(width - x);
-            let crop = image::imageops::crop_imm(&rgba, x, y, tile_width, tile_height);
-            let image = crop.to_image();
+            let tile_width = tile_size.min(width - x);
+            let left = x.saturating_sub(TILE_PAD);
+            let top = y.saturating_sub(TILE_PAD);
+            let right = (x + tile_width + TILE_PAD).min(width);
+            let bottom = (y + tile_height + TILE_PAD).min(height);
+            let crop =
+                image::imageops::crop_imm(rgba, left, top, right - left, bottom - top).to_image();
+            let size = [crop.width() as usize, crop.height() as usize];
+            let image = if premultiplied {
+                ColorImage::from_rgba_premultiplied(size, crop.as_raw())
+            } else {
+                ColorImage::from_rgba_unmultiplied(size, crop.as_raw())
+            };
             tiles.push(DetailTile {
-                image: ColorImage::from_rgba_unmultiplied(
-                    [tile_width as usize, tile_height as usize],
-                    image.as_raw(),
-                ),
+                image,
                 x,
                 y,
                 width: tile_width,
                 height: tile_height,
+                pad_left: x - left,
+                pad_top: y - top,
             });
-            x += DETAIL_TILE_SIZE;
+            x += tile_size;
         }
-        y += DETAIL_TILE_SIZE;
+        y += tile_size;
     }
+    tiles
+}
 
-    Ok(DetailImage {
-        width,
-        height,
-        tiles,
-    })
+/// Rasterizes an SVG so its longest side is `side` pixels (within the caps).
+fn render_svg_pixmap(
+    path: &Path,
+    side: u32,
+) -> Result<(resvg::tiny_skia::Pixmap, (u32, u32), u32)> {
+    let data = std::fs::read(path).with_context(|| format!("Could not read {}", path.display()))?;
+    let mut options = resvg::usvg::Options::default();
+    options.resources_dir = path.parent().map(|p| p.to_path_buf());
+    options.fontdb = system_fonts();
+    let tree = resvg::usvg::Tree::from_data(&data, &options)
+        .map_err(|error| anyhow!("SVG parse error: {error}"))?;
+    let size = tree.size();
+    let intrinsic_w = size.width().max(1.0);
+    let intrinsic_h = size.height().max(1.0);
+
+    let longest = intrinsic_w.max(intrinsic_h);
+    let mut scale = side.clamp(16, SVG_MAX_SIDE) as f32 / longest;
+    let pixels = (intrinsic_w * scale) as f64 * (intrinsic_h * scale) as f64;
+    if pixels > SVG_MAX_PIXELS as f64 {
+        scale *= (SVG_MAX_PIXELS as f64 / pixels).sqrt() as f32;
+    }
+    let width = (intrinsic_w * scale).round().max(1.0) as u32;
+    let height = (intrinsic_h * scale).round().max(1.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| anyhow!("SVG is too large to render"))?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Ok((
+        pixmap,
+        (intrinsic_w.round() as u32, intrinsic_h.round() as u32),
+        width.max(height),
+    ))
 }
 
 pub fn decode_video_frame(data: &[u8], width: u32, height: u32) -> Option<ColorImage> {
@@ -690,23 +732,29 @@ mod tests {
     use image::{Rgba, RgbaImage};
 
     #[test]
-    fn detail_loader_tiles_a_large_image_without_losing_dimensions() {
+    fn full_loader_keeps_every_pixel_of_a_large_image() {
         let path =
             std::env::temp_dir().join(format!("lumen-detail-test-{}.png", std::process::id()));
-        let image = RgbaImage::from_pixel(3000, 2200, Rgba([90, 120, 150, 255]));
+        // Long and narrow, like a webtoon strip: must not be downscaled at all.
+        let image = RgbaImage::from_pixel(2000, 9000, Rgba([90, 120, 150, 255]));
         image.save(&path).expect("save test image");
 
-        let detail = load_detail(&path).expect("load detail");
+        let full = load_full(&path, MediaKind::Image, 0, 4096).expect("load full");
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(detail.width, 3000);
-        assert_eq!(detail.height, 2200);
-        assert_eq!(detail.tiles.len(), 4);
-        assert_eq!(
-            (detail.tiles[0].width, detail.tiles[0].height),
-            (2048, 2048)
-        );
-        assert_eq!((detail.tiles[3].x, detail.tiles[3].y), (2048, 2048));
-        assert_eq!((detail.tiles[3].width, detail.tiles[3].height), (952, 152));
+        assert_eq!((full.width, full.height), (2000, 9000));
+        assert_eq!(full.source_size, (2000, 9000));
+        assert_eq!(full.tiles.len(), 3);
+        let covered: u64 = full
+            .tiles
+            .iter()
+            .map(|tile| tile.width as u64 * tile.height as u64)
+            .sum();
+        assert_eq!(covered, 2000 * 9000);
+        // Middle tile carries padding on both sides of its core region.
+        let middle = &full.tiles[1];
+        assert_eq!((middle.y, middle.height), (4096, 4096));
+        assert_eq!(middle.pad_top, TILE_PAD);
+        assert_eq!(middle.image.size[1] as u32, 4096 + 2 * TILE_PAD);
     }
 }

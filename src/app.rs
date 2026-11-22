@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Order, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+    RichText, Sense, Stroke, StrokeKind, TextureFilter, TextureHandle, TextureOptions,
+    TextureWrapMode, Vec2,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::loader::{
-    DetailImage, DetailLoader, DetailMessage, LoadedImage, PreviewImage, PreviewLoader,
-    PreviewMessage, ThumbLoader, ThumbResult, ViewerImage, ViewerLoader, ViewerMessage,
+    DetailImage, DetailLoader, DetailMessage, LoadedImage, ThumbLoader, ThumbResult, ViewerImage,
+    ViewerLoader, ViewerMessage,
 };
 use crate::media::{
     ffmpeg_path, format_bytes, format_duration, scan_folder, sort_items, truncate_middle,
@@ -27,6 +30,9 @@ struct Settings {
     folder: Option<PathBuf>,
     sort: SortMode,
     recursive: bool,
+    /// How many levels of subfolders to include when `recursive` is on.
+    #[serde(default = "default_subfolder_depth")]
+    subfolder_depth: usize,
     thumb_scale: f32,
     muted: bool,
     looping: bool,
@@ -38,11 +44,16 @@ impl Default for Settings {
             folder: None,
             sort: SortMode::Name,
             recursive: false,
+            subfolder_depth: default_subfolder_depth(),
             thumb_scale: 1.0,
             muted: false,
             looping: false,
         }
     }
+}
+
+fn default_subfolder_depth() -> usize {
+    24
 }
 
 struct Toast {
@@ -142,26 +153,46 @@ struct DetailTextureTile {
     y: u32,
     width: u32,
     height: u32,
+    /// The tile's core region inside its (padded) texture.
+    uv: Rect,
 }
 
+/// A still image uploaded at full resolution as GPU tiles.
 struct DetailTexture {
     width: u32,
     height: u32,
+    /// For SVGs: the longest side the raster was rendered at.
+    svg_side: Option<u32>,
     tiles: Vec<DetailTextureTile>,
 }
 
 enum DetailState {
-    None,
     Loading(u64),
     Ready(DetailTexture),
     Failed,
 }
 
-struct PreviewEntry {
-    texture: TextureHandle,
-    image: egui::ColorImage,
-    source_size: (u32, u32),
+/// Full-resolution still in the shared cache (viewer, neighbours, vertical mode).
+struct StillEntry {
+    state: DetailState,
+    /// An SVG re-render at a new size in flight: (generation, side). The current
+    /// raster stays on screen until it arrives.
+    rerender: Option<(u64, u32)>,
 }
+
+/// Textures for anything shown outside the grid: linear filtering with mipmaps,
+/// so a large image shown small is averaged properly instead of aliasing.
+const FULL_TEXTURE: TextureOptions = TextureOptions {
+    magnification: TextureFilter::Linear,
+    minification: TextureFilter::Linear,
+    wrap_mode: TextureWrapMode::ClampToEdge,
+    mipmap_mode: Some(TextureFilter::Linear),
+};
+
+const MIN_ZOOM: f32 = 0.25;
+const MAX_ZOOM: f32 = 32.0;
+/// Space between items in vertical mode, in points.
+const VERTICAL_GAP: f32 = 12.0;
 
 struct Viewer {
     path: PathBuf,
@@ -171,12 +202,86 @@ struct Viewer {
     zoom: f32,
     pan: Vec2,
     vertical: bool,
-    detail: DetailState,
+    /// Vertical mode column width as a fraction of the viewport width, captured from
+    /// the current image's fitted width when vertical mode is entered.
+    column_ratio: Option<f32>,
     carousel_offset: f32,
     carousel_target: f32,
+    /// Vertical mode: scroll distance in pixels still to be applied to the target.
+    /// Converted to carousel units against the real item heights at render time.
+    scroll_px: f32,
+}
+
+impl Viewer {
+    fn zoom_by(&mut self, factor: f32) {
+        zoom_about_center(&mut self.zoom, &mut self.pan, factor);
+    }
+}
+
+/// Zooms by `factor` around the viewport center (buttons and keys).
+fn zoom_about_center(zoom: &mut f32, pan: &mut Vec2, factor: f32) {
+    let old = *zoom;
+    *zoom = (old * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+    *pan *= *zoom / old;
+}
+
+/// Moves a vertical-mode carousel position by `px` pixels.
+///
+/// Positions are in item units: an integer centers that item, and the stretch from
+/// item `n` to `n + 1` covers half of each item plus the gap. Walking segment by
+/// segment keeps the conversion exact even when neighbouring items differ wildly in
+/// height (a single "pixels per unit" factor would make the view leap).
+fn carousel_shift(offset: f32, px: f32, height_at: &dyn Fn(isize) -> f32) -> f32 {
+    let mut base = offset.floor();
+    let mut frac = offset - base;
+    let mut px = px;
+    for _ in 0..4096 {
+        let page = base as isize;
+        let segment = (height_at(page) * 0.5 + VERTICAL_GAP + height_at(page + 1) * 0.5).max(1.0);
+        if px >= 0.0 {
+            let room = (1.0 - frac) * segment;
+            if px < room {
+                return base + frac + px / segment;
+            }
+            px -= room;
+            base += 1.0;
+            frac = 0.0;
+        } else {
+            let room = frac * segment;
+            if -px <= room {
+                return base + frac + px / segment;
+            }
+            px += room;
+            base -= 1.0;
+            frac = 1.0;
+        }
+    }
+    base + frac
+}
+
+/// A folder scan running on a background thread.
+struct ScanJob {
+    folder: PathBuf,
+    found: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<Result<Vec<MediaItem>, String>>,
+    /// Item to select once the scan finishes.
+    focus: Option<PathBuf>,
+    /// Open `focus` in the viewer once the scan finishes.
+    open_focus: bool,
 }
 
 pub struct GalleryApp {
+    scan: Option<ScanJob>,
+    depth_dirty: bool,
+    /// Full-resolution stills, keyed by path. Only what is on screen plus the
+    /// items right before and after the cursor are kept.
+    stills: HashMap<PathBuf, StillEntry>,
+    still_generation: u64,
+    /// SVG raster size (longest side, in physical pixels) each visible SVG needs.
+    svg_wanted: HashMap<PathBuf, u32>,
+    /// Items drawn this frame in vertical mode.
+    vertical_visible: Vec<PathBuf>,
     settings: Settings,
     folder: Option<PathBuf>,
     items: Vec<MediaItem>,
@@ -196,11 +301,6 @@ pub struct GalleryApp {
     viewer_loader: ViewerLoader,
     viewer_generation: u64,
     detail_loader: DetailLoader,
-    preview_loader: PreviewLoader,
-    preview_generation: u64,
-    previews: HashMap<PathBuf, PreviewEntry>,
-    preview_pending: HashSet<PathBuf>,
-    failed_previews: HashSet<PathBuf>,
     toast: Option<Toast>,
     error_banner: Option<String>,
     show_help: bool,
@@ -215,6 +315,12 @@ impl GalleryApp {
         let mut app = Self {
             settings,
             folder: None,
+            scan: None,
+            depth_dirty: false,
+            stills: HashMap::new(),
+            still_generation: 0,
+            svg_wanted: HashMap::new(),
+            vertical_visible: Vec::new(),
             items: Vec::new(),
             filtered: Vec::new(),
             cursor: 0,
@@ -224,7 +330,7 @@ impl GalleryApp {
             grid_cols: 4,
             scroll_to_cursor: false,
             thumbs: ThumbCache::new(MAX_THUMBS),
-            thumb_loader: ThumbLoader::new(&cc.egui_ctx, 4),
+            thumb_loader: ThumbLoader::new(&cc.egui_ctx, ThumbLoader::default_workers()),
             thumb_generation: 0,
             failed_thumbs: HashSet::new(),
             metas: HashMap::new(),
@@ -232,11 +338,6 @@ impl GalleryApp {
             viewer_loader: ViewerLoader::new(&cc.egui_ctx),
             viewer_generation: 0,
             detail_loader: DetailLoader::new(&cc.egui_ctx),
-            preview_loader: PreviewLoader::new(&cc.egui_ctx),
-            preview_generation: 0,
-            previews: HashMap::new(),
-            preview_pending: HashSet::new(),
-            failed_previews: HashSet::new(),
             toast: None,
             error_banner: None,
             show_help: false,
@@ -283,22 +384,26 @@ impl GalleryApp {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.clone());
-            self.open_folder(folder, ctx);
-            if let Some(index) = self
-                .filtered
-                .iter()
-                .position(|item_index| self.items[*item_index].path == focus)
-            {
-                self.cursor = index;
-                self.scroll_to_cursor = true;
-                self.open_viewer(ctx);
-            }
+            self.start_scan(folder, Some(focus), true, ctx);
         } else {
             self.open_folder(path, ctx);
         }
     }
 
     fn open_folder(&mut self, folder: PathBuf, ctx: &egui::Context) {
+        self.start_scan(folder, None, false, ctx);
+    }
+
+    /// Starts scanning `folder` in the background. Opening a different folder clears
+    /// the library right away; rescanning the same one keeps the grid visible until
+    /// the new results arrive.
+    fn start_scan(
+        &mut self,
+        folder: PathBuf,
+        focus: Option<PathBuf>,
+        open_focus: bool,
+        ctx: &egui::Context,
+    ) {
         let folder = if folder.is_file() {
             folder
                 .parent()
@@ -308,6 +413,7 @@ impl GalleryApp {
             folder
         };
 
+        let same_folder = self.folder.as_ref() == Some(&folder);
         self.folder = Some(folder.clone());
         self.settings.folder = Some(folder.clone());
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -316,16 +422,88 @@ impl GalleryApp {
         )));
         self.viewer = None;
         self.viewer_generation = self.viewer_generation.wrapping_add(1);
-        self.clear_previews();
-        self.thumb_generation = self.thumb_generation.wrapping_add(1);
-        self.thumbs.clear();
-        self.failed_thumbs.clear();
-        self.metas.clear();
-        self.cursor = 0;
-        self.search.clear();
+        self.stills.clear();
         self.error_banner = None;
+        if !same_folder {
+            self.thumb_generation = self.thumb_generation.wrapping_add(1);
+            self.thumbs.clear();
+            self.failed_thumbs.clear();
+            self.metas.clear();
+            self.cursor = 0;
+            self.search.clear();
+            self.items.clear();
+            self.rebuild_filtered();
+        }
 
-        match scan_folder(&folder, self.settings.recursive) {
+        if let Some(previous) = self.scan.take() {
+            previous.cancel.store(true, Ordering::Relaxed);
+        }
+        let found = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        {
+            let folder = folder.clone();
+            let max_depth = if self.settings.recursive {
+                self.settings.subfolder_depth.clamp(1, 64) + 1
+            } else {
+                1
+            };
+            let found = Arc::clone(&found);
+            let cancel = Arc::clone(&cancel);
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("lumen-scan".into())
+                .spawn(move || {
+                    // Repaint periodically so the progress count stays live.
+                    let done = Arc::new(AtomicBool::new(false));
+                    {
+                        let done = Arc::clone(&done);
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            while !done.load(Ordering::Relaxed) {
+                                ctx.request_repaint();
+                                std::thread::sleep(std::time::Duration::from_millis(120));
+                            }
+                        });
+                    }
+                    let result = scan_folder(&folder, max_depth, &found, &cancel)
+                        .map_err(|error| error.to_string());
+                    done.store(true, Ordering::Relaxed);
+                    let _ = sender.send(result);
+                    ctx.request_repaint();
+                })
+                .ok();
+        }
+        self.scan = Some(ScanJob {
+            folder,
+            found,
+            cancel,
+            receiver,
+            focus,
+            open_focus,
+        });
+        self.save_settings();
+        ctx.request_repaint();
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.scan else {
+            return;
+        };
+        let result = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("The folder scan stopped.".to_owned()),
+        };
+        let Some(job) = self.scan.take() else {
+            return;
+        };
+        if self.folder.as_ref() != Some(&job.folder) {
+            return;
+        }
+
+        let previous = self.current_item().map(|item| item.path.clone());
+        match result {
             Ok(mut items) => {
                 sort_items(&mut items, self.settings.sort);
                 self.items = items;
@@ -335,14 +513,36 @@ impl GalleryApp {
             }
             Err(error) => {
                 self.items.clear();
-                self.error_banner = Some(error.to_string());
+                self.error_banner = Some(error);
                 self.notify("Could not read that folder.", true);
             }
         }
-
+        let live: HashSet<&PathBuf> = self.items.iter().map(|item| &item.path).collect();
+        self.metas.retain(|path, _| live.contains(path));
+        self.cursor = 0;
         self.rebuild_filtered();
-        self.save_settings();
+
+        let target = job.focus.or(previous);
+        if let Some(target) = target {
+            if let Some(index) = self
+                .filtered
+                .iter()
+                .position(|item_index| self.items[*item_index].path == target)
+            {
+                self.cursor = index;
+                self.scroll_to_cursor = true;
+                if job.open_focus {
+                    self.open_viewer(ctx);
+                }
+            }
+        }
         ctx.request_repaint();
+    }
+
+    fn scan_progress(&self) -> Option<usize> {
+        self.scan
+            .as_ref()
+            .map(|job| job.found.load(Ordering::Relaxed))
     }
 
     fn rescan(&mut self, ctx: &egui::Context) {
@@ -350,17 +550,7 @@ impl GalleryApp {
             return;
         };
         let selected = self.current_item().map(|item| item.path.clone());
-        self.open_folder(folder, ctx);
-        if let Some(path) = selected {
-            if let Some(index) = self
-                .filtered
-                .iter()
-                .position(|item_index| self.items[*item_index].path == path)
-            {
-                self.cursor = index;
-                self.scroll_to_cursor = true;
-            }
-        }
+        self.start_scan(folder, selected, false, ctx);
     }
 
     fn rebuild_filtered(&mut self) {
@@ -383,20 +573,12 @@ impl GalleryApp {
         self.scroll_to_cursor = true;
     }
 
-    fn clear_previews(&mut self) {
-        self.preview_generation = self.preview_generation.wrapping_add(1);
-        self.previews.clear();
-        self.preview_pending.clear();
-        self.failed_previews.clear();
-    }
-
     fn open_viewer(&mut self, ctx: &egui::Context) {
         self.sync_viewer_prefs();
         let Some(item) = self.current_item().cloned() else {
             return;
         };
 
-        self.clear_previews();
         self.viewer_generation = self.viewer_generation.wrapping_add(1);
         let generation = self.viewer_generation;
 
@@ -417,28 +599,35 @@ impl GalleryApp {
                     Err(error) => ViewState::Error(format!("{error:#}")),
                 }
             }
-            _ => {
-                self.viewer_loader
-                    .request(item.path.clone(), item.kind, generation);
+            MediaKind::Gif => {
+                self.viewer_loader.request(item.path.clone(), generation);
                 ViewState::Loading { generation }
             }
+            // Stills are drawn from the full-resolution cache (see `ensure_stills`).
+            MediaKind::Image | MediaKind::Svg => still_view_state(),
         };
+        let source_size = self
+            .metas
+            .get(&item.path)
+            .and_then(|meta| meta.dimensions)
+            .unwrap_or((0, 0));
 
         if let ViewState::Error(error) = &state {
             self.notify(error.clone(), true);
         }
 
         self.viewer = Some(Viewer {
+            column_ratio: None,
             path: item.path,
             kind: item.kind,
-            source_size: (0, 0),
+            source_size,
             state,
             zoom: 1.0,
             pan: Vec2::ZERO,
             vertical: false,
-            detail: DetailState::None,
             carousel_offset: 0.0,
             carousel_target: 0.0,
+            scroll_px: 0.0,
         });
         ctx.request_repaint();
     }
@@ -447,7 +636,7 @@ impl GalleryApp {
         self.sync_viewer_prefs();
         self.viewer = None;
         self.viewer_generation = self.viewer_generation.wrapping_add(1);
-        self.clear_previews();
+        self.stills.clear();
         self.save_settings();
     }
 
@@ -487,11 +676,14 @@ impl GalleryApp {
     fn toggle_vertical(&mut self, ctx: &egui::Context) {
         let mut turning_off = false;
         let mut enabled = false;
+        // Carousel offsets are absolute item indices, so start at the current item.
+        let cursor = self.cursor as f32;
         if let Some(viewer) = &mut self.viewer {
             if matches!(viewer.state, ViewState::Image { .. }) {
                 viewer.vertical = !viewer.vertical;
-                viewer.carousel_offset = 0.0;
-                viewer.carousel_target = 0.0;
+                viewer.column_ratio = None;
+                viewer.carousel_offset = cursor;
+                viewer.carousel_target = cursor;
                 enabled = viewer.vertical;
                 turning_off = !viewer.vertical;
             }
@@ -500,107 +692,37 @@ impl GalleryApp {
             return;
         }
         if turning_off {
-            self.sync_state_from_preview(ctx);
-        } else {
-            self.ensure_vertical_previews();
+            self.sync_state_from_vertical(ctx);
         }
     }
 
-    fn sync_state_from_preview(&mut self, ctx: &egui::Context) {
+    /// Leaving vertical mode: show the item vertical mode ended on. Stills keep
+    /// using the shared full-resolution cache, so nothing is reloaded.
+    fn sync_state_from_vertical(&mut self, ctx: &egui::Context) {
         let Some(item) = self.current_item().cloned() else {
             return;
         };
-        if item.kind == MediaKind::Video {
-            self.open_viewer(ctx);
-            return;
-        }
         let unchanged = self.viewer.as_ref().is_some_and(|viewer| {
             viewer.path == item.path && matches!(viewer.state, ViewState::Image { .. })
         });
         if unchanged {
-            self.clear_previews();
             return;
         }
-        let Some(entry) = self.previews.get(&item.path) else {
-            let state_still_matches = self.viewer.as_ref().is_some_and(|viewer| {
-                viewer.path == item.path && matches!(viewer.state, ViewState::Image { .. })
-            });
-            if state_still_matches {
-                self.clear_previews();
-            } else {
-                self.open_viewer(ctx);
-            }
+        if !matches!(item.kind, MediaKind::Image | MediaKind::Svg) {
+            // Videos and GIFs need their player / all frames.
+            self.open_viewer(ctx);
             return;
-        };
-
-        let image = entry.image.clone();
-        let texture = entry.texture.clone();
-        let source_size = entry.source_size;
-        let generation = self.viewer_generation;
-        let needs_detail =
-            item.kind == MediaKind::Image && (source_size.0 > 2560 || source_size.1 > 2560);
-
+        }
+        let source_size = self
+            .metas
+            .get(&item.path)
+            .and_then(|meta| meta.dimensions)
+            .unwrap_or((0, 0));
         if let Some(viewer) = &mut self.viewer {
             viewer.path = item.path.clone();
             viewer.kind = item.kind;
-            viewer.state = ViewState::Image {
-                loaded: LoadedImage::Static(image),
-                texture: Some(texture),
-                frame_index: 0,
-                frame_started: Instant::now(),
-                paused: false,
-                texture_frame: 0,
-            };
+            viewer.state = still_view_state();
             viewer.source_size = source_size;
-            viewer.detail = if needs_detail {
-                DetailState::Loading(generation)
-            } else {
-                DetailState::None
-            };
-        }
-        if needs_detail {
-            self.detail_loader.request(item.path.clone(), generation);
-        }
-        self.clear_previews();
-    }
-
-    fn ensure_vertical_previews(&mut self) {
-        if self.filtered.is_empty() {
-            return;
-        }
-        let vertical = self
-            .viewer
-            .as_ref()
-            .map(|viewer| viewer.vertical)
-            .unwrap_or(false);
-        if !vertical {
-            return;
-        }
-
-        let count = self.filtered.len();
-        let generation = self.preview_generation;
-        let mut needed = HashSet::new();
-        let mut requests = Vec::new();
-
-        for delta in -2isize..=2 {
-            let index = wrap_index(self.cursor as isize + delta, count);
-            let item = &self.items[self.filtered[index]];
-            needed.insert(item.path.clone());
-            if !self.previews.contains_key(&item.path)
-                && !self.preview_pending.contains(&item.path)
-                && !self.failed_previews.contains(&item.path)
-            {
-                requests.push((item.path.clone(), item.kind));
-            }
-        }
-
-        for (path, kind) in requests {
-            self.preview_pending.insert(path.clone());
-            self.preview_loader.request(path, kind, generation);
-        }
-
-        if self.previews.len() > 8 {
-            self.previews.retain(|path, _| needed.contains(path));
         }
     }
 
@@ -637,28 +759,111 @@ impl GalleryApp {
             new_cursor = wrap_index(viewer.carousel_offset.round() as isize, count);
         }
 
-        if new_cursor != self.cursor {
-            self.cursor = new_cursor;
-            let path = self.current_item().map(|item| item.path.clone());
-            let source_size = path
-                .as_ref()
-                .and_then(|path| self.previews.get(path))
-                .map(|entry| entry.source_size);
-            if let Some(viewer) = &mut self.viewer {
-                if let Some(source_size) = source_size {
-                    viewer.source_size = source_size;
+        self.cursor = new_cursor;
+    }
+
+    /// Keeps full-resolution stills for everything on screen plus the items right
+    /// before and after the cursor; drops the rest. Runs after the UI so it sees
+    /// what this frame drew and which SVG sizes it needs.
+    fn ensure_stills(&mut self) {
+        let Some(viewer) = &self.viewer else {
+            self.stills.clear();
+            self.svg_wanted.clear();
+            return;
+        };
+        if self.filtered.is_empty() {
+            self.stills.clear();
+            return;
+        }
+        let count = self.filtered.len();
+        let mut needed: Vec<(PathBuf, MediaKind)> = Vec::new();
+        let mut push = |path: &PathBuf, kind: MediaKind| {
+            if !needed.iter().any(|(p, _)| p == path) {
+                needed.push((path.clone(), kind));
+            }
+        };
+
+        let vertical = viewer.vertical && matches!(viewer.state, ViewState::Image { .. });
+        if vertical {
+            for path in &self.vertical_visible {
+                if let Some(item) = self.items.iter().find(|item| &item.path == path) {
+                    push(&item.path, item.kind);
                 }
             }
-            if let Some(path) = path {
-                if let Some(entry) = self.previews.get(&path) {
-                    let dims = entry.source_size;
-                    let meta = self.metas.entry(path).or_default();
-                    meta.dimensions = Some(dims);
+            for delta in -1isize..=1 {
+                let item =
+                    &self.items[self.filtered[wrap_index(self.cursor as isize + delta, count)]];
+                push(&item.path, item.kind);
+            }
+        } else {
+            if matches!(viewer.kind, MediaKind::Image | MediaKind::Svg) {
+                push(&viewer.path, viewer.kind);
+            }
+            // Prefetch the neighbours so stepping through stays instant.
+            for delta in [-1isize, 1] {
+                let index = self.cursor as isize + delta;
+                if index >= 0 && (index as usize) < count {
+                    let item = &self.items[self.filtered[index as usize]];
+                    if matches!(item.kind, MediaKind::Image | MediaKind::Svg) {
+                        push(&item.path, item.kind);
+                    }
                 }
             }
         }
+        // In vertical mode GIFs and videos appear as stills too (first frame /
+        // poster frame); the viewer's own animated GIF keeps its frames.
+        let animated_path = match &viewer.state {
+            ViewState::Image { loaded, .. } if !matches!(loaded, LoadedImage::Still) => {
+                Some(viewer.path.clone())
+            }
+            _ => None,
+        };
+        needed.retain(|(path, _)| Some(path) != animated_path.as_ref());
 
-        self.ensure_vertical_previews();
+        self.stills
+            .retain(|path, _| needed.iter().any(|(p, _)| p == path));
+        self.svg_wanted
+            .retain(|path, _| needed.iter().any(|(p, _)| p == path));
+
+        for (path, kind) in needed {
+            let wanted_side = self.svg_wanted.get(&path).copied().unwrap_or(2048);
+            match self.stills.get_mut(&path) {
+                None => {
+                    self.still_generation = self.still_generation.wrapping_add(1);
+                    let generation = self.still_generation;
+                    self.detail_loader
+                        .request(path.clone(), kind, generation, wanted_side);
+                    self.stills.insert(
+                        path,
+                        StillEntry {
+                            state: DetailState::Loading(generation),
+                            rerender: None,
+                        },
+                    );
+                }
+                Some(entry) if kind == MediaKind::Svg => {
+                    // Re-rasterize when the SVG is shown noticeably larger than its
+                    // raster (or much smaller, to free memory).
+                    let current = match &entry.state {
+                        DetailState::Ready(texture) => texture.svg_side,
+                        _ => None,
+                    };
+                    let pending = entry.rerender.map(|(_, side)| side);
+                    if let Some(side) = current {
+                        let target = pending.unwrap_or(side) as f32;
+                        let wanted = wanted_side as f32;
+                        if wanted > target * 1.15 || wanted < target * 0.4 {
+                            self.still_generation = self.still_generation.wrapping_add(1);
+                            let generation = self.still_generation;
+                            entry.rerender = Some((generation, wanted_side));
+                            self.detail_loader
+                                .request(path.clone(), kind, generation, wanted_side);
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     fn navigate_grid(&mut self, delta: isize) {
@@ -734,15 +939,10 @@ impl GalleryApp {
                         image: loaded,
                         source_size,
                     } = viewer_image;
-                    let mut detail_request = None;
                     let mut installed_meta = None;
+                    let cursor = self.cursor as f32;
 
                     if let Some(viewer) = &mut self.viewer {
-                        let animated = loaded.is_animated();
-                        let photo = viewer.kind == MediaKind::Image;
-                        let needs_detail =
-                            photo && !animated && (source_size.0 > 2560 || source_size.1 > 2560);
-
                         viewer.state = ViewState::Image {
                             loaded,
                             texture: None,
@@ -754,17 +954,8 @@ impl GalleryApp {
                         viewer.source_size = source_size;
                         viewer.zoom = 1.0;
                         viewer.pan = Vec2::ZERO;
-                        viewer.carousel_offset = 0.0;
-                        viewer.carousel_target = 0.0;
-                        viewer.detail = if needs_detail {
-                            DetailState::Loading(generation)
-                        } else {
-                            DetailState::None
-                        };
-
-                        if needs_detail {
-                            detail_request = Some((viewer.path.clone(), generation));
-                        }
+                        viewer.carousel_offset = cursor;
+                        viewer.carousel_target = cursor;
                         installed_meta = Some((viewer.path.clone(), source_size));
                     }
 
@@ -777,9 +968,6 @@ impl GalleryApp {
                                 has_audio: false,
                             },
                         );
-                    }
-                    if let Some((path, generation)) = detail_request {
-                        self.detail_loader.request(path, generation);
                     }
                 }
                 Err(error) => {
@@ -798,12 +986,19 @@ impl GalleryApp {
                 generation,
                 result,
             } = message;
-            let matches = self.viewer.as_ref().is_some_and(|viewer| {
-                viewer.path == path
-                    && matches!(&viewer.detail, DetailState::Loading(current) if *current == generation)
-            });
-            if !matches {
+            let Some(entry) = self.stills.get_mut(&path) else {
                 continue;
+            };
+            let initial =
+                matches!(entry.state, DetailState::Loading(current) if current == generation);
+            let rerender = entry
+                .rerender
+                .is_some_and(|(current, _)| current == generation);
+            if !initial && !rerender {
+                continue;
+            }
+            if rerender {
+                entry.rerender = None;
             }
 
             match result {
@@ -811,14 +1006,25 @@ impl GalleryApp {
                     let DetailImage {
                         width,
                         height,
+                        source_size,
+                        svg_side,
                         tiles,
                     } = detail;
                     let mut texture_tiles = Vec::with_capacity(tiles.len());
                     for tile in tiles {
+                        let [tex_w, tex_h] = tile.image.size;
+                        let (tex_w, tex_h) = (tex_w.max(1) as f32, tex_h.max(1) as f32);
+                        let uv = Rect::from_min_max(
+                            Pos2::new(tile.pad_left as f32 / tex_w, tile.pad_top as f32 / tex_h),
+                            Pos2::new(
+                                (tile.pad_left + tile.width) as f32 / tex_w,
+                                (tile.pad_top + tile.height) as f32 / tex_h,
+                            ),
+                        );
                         let texture = ctx.load_texture(
-                            format!("detail:{}:{}:{}", path.display(), tile.x, tile.y),
+                            format!("full:{}:{}:{}", path.display(), tile.x, tile.y),
                             tile.image,
-                            TextureOptions::LINEAR,
+                            FULL_TEXTURE,
                         );
                         texture_tiles.push(DetailTextureTile {
                             texture,
@@ -826,55 +1032,27 @@ impl GalleryApp {
                             y: tile.y,
                             width: tile.width,
                             height: tile.height,
+                            uv,
                         });
                     }
-                    if let Some(viewer) = &mut self.viewer {
-                        viewer.detail = DetailState::Ready(DetailTexture {
-                            width,
-                            height,
-                            tiles: texture_tiles,
-                        });
-                    }
-                }
-                Err(_) => {
-                    if let Some(viewer) = &mut self.viewer {
-                        viewer.detail = DetailState::Failed;
-                    }
-                }
-            }
-        }
-
-        let preview_messages = self.preview_loader.poll();
-        for message in preview_messages {
-            let PreviewMessage::Loaded {
-                path,
-                generation,
-                result,
-            } = message;
-            if generation != self.preview_generation {
-                continue;
-            }
-            self.preview_pending.remove(&path);
-            match result {
-                Ok(PreviewImage { image, source_size }) => {
-                    let texture = ctx.load_texture(
-                        format!("preview:{}", path.display()),
-                        image.clone(),
-                        TextureOptions::LINEAR,
-                    );
-                    self.previews.insert(
-                        path.clone(),
-                        PreviewEntry {
-                            texture,
-                            image,
-                            source_size,
-                        },
-                    );
-                    let meta = self.metas.entry(path).or_default();
+                    entry.state = DetailState::Ready(DetailTexture {
+                        width,
+                        height,
+                        svg_side,
+                        tiles: texture_tiles,
+                    });
+                    let meta = self.metas.entry(path.clone()).or_default();
                     meta.dimensions = Some(source_size);
+                    if let Some(viewer) = &mut self.viewer {
+                        if viewer.path == path && viewer.source_size == (0, 0) {
+                            viewer.source_size = source_size;
+                        }
+                    }
                 }
                 Err(_) => {
-                    self.failed_previews.insert(path);
+                    if initial {
+                        entry.state = DetailState::Failed;
+                    }
                 }
             }
         }
@@ -911,12 +1089,12 @@ impl GalleryApp {
                     if let Some(image) = loaded.frame(*frame_index) {
                         let image = image.clone();
                         if let Some(texture) = texture.as_mut() {
-                            texture.set(image, TextureOptions::LINEAR);
+                            texture.set(image, FULL_TEXTURE);
                         } else {
                             *texture = Some(ctx.load_texture(
                                 format!("viewer:{}", path.display()),
                                 image,
-                                TextureOptions::LINEAR,
+                                FULL_TEXTURE,
                             ));
                         }
                         *texture_frame = *frame_index;
@@ -1057,13 +1235,18 @@ impl GalleryApp {
                         toggle_vertical_requested = true;
                     }
                     if viewer.vertical {
-                        // Match one mouse-wheel notch (about 0.15 page here).
-                        let step = if page_up || page_down { 1.0 } else { 0.15 };
-                        if up || page_up {
-                            viewer.carousel_target -= step;
+                        // Arrows scroll a fixed pixel distance; page keys jump a whole item.
+                        if page_up {
+                            viewer.carousel_target -= 1.0;
                         }
-                        if down || page_down {
-                            viewer.carousel_target += step;
+                        if page_down {
+                            viewer.carousel_target += 1.0;
+                        }
+                        if up && !page_up {
+                            viewer.scroll_px -= 120.0;
+                        }
+                        if down && !page_down {
+                            viewer.scroll_px += 120.0;
                         }
                     } else {
                         let step = if page_up || page_down { 420.0 } else { 76.0 };
@@ -1078,10 +1261,10 @@ impl GalleryApp {
                         }
                     }
                     if ctx.input(|input| input.key_pressed(egui::Key::Plus)) {
-                        viewer.zoom = (viewer.zoom * 1.15).clamp(0.5, 8.0);
+                        viewer.zoom_by(1.15);
                     }
                     if ctx.input(|input| input.key_pressed(egui::Key::Minus)) {
-                        viewer.zoom = (viewer.zoom / 1.15).clamp(0.5, 8.0);
+                        viewer.zoom_by(1.0 / 1.15);
                     }
                     if ctx.input(|input| input.key_pressed(egui::Key::Num0)) {
                         viewer.zoom = 1.0;
@@ -1326,7 +1509,34 @@ impl GalleryApp {
                         );
                     }
 
+                    if let Some(found) = self.scan_progress() {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(
+                            RichText::new(format!("Scanning… {found} found"))
+                                .size(11.0)
+                                .color(theme::TEXT_DIM),
+                        );
+                    }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.settings.recursive {
+                            let response = ui
+                                .add(
+                                    egui::DragValue::new(&mut self.settings.subfolder_depth)
+                                        .range(1..=64)
+                                        .speed(0.1)
+                                        .suffix(" levels"),
+                                )
+                                .on_hover_text("How many levels of subfolders to include");
+                            if response.changed() {
+                                self.depth_dirty = true;
+                            }
+                            // Rescan once the user stops dragging / typing, not on every step.
+                            if self.depth_dirty && !response.dragged() && !response.has_focus() {
+                                self.depth_dirty = false;
+                                recursive_changed = true;
+                            }
+                        }
                         if ui
                             .checkbox(&mut self.settings.recursive, "Subfolders")
                             .changed()
@@ -1392,6 +1602,13 @@ impl GalleryApp {
                     if welcome_screen(ui, true) {
                         open_folder = true;
                     }
+                } else if let (true, Some(found)) = (self.items.is_empty(), self.scan_progress()) {
+                    let text = if found == 0 {
+                        "Scanning folder…".to_owned()
+                    } else {
+                        format!("Scanning folder… {found} found")
+                    };
+                    paint_loading(ui, ui.max_rect(), &text);
                 } else if self.items.is_empty() {
                     if welcome_screen(ui, false) {
                         open_folder = true;
@@ -1864,7 +2081,7 @@ impl GalleryApp {
                                     viewer.pan = Vec2::ZERO;
                                 }
                                 if compact_button(ui, "+").clicked() {
-                                    viewer.zoom = (viewer.zoom * 1.15).clamp(0.5, 8.0);
+                                    zoom_about_center(&mut viewer.zoom, &mut viewer.pan, 1.15);
                                 }
                                 ui.label(
                                     RichText::new(format!("{:.0}%", viewer.zoom * 100.0))
@@ -1872,7 +2089,11 @@ impl GalleryApp {
                                         .color(theme::TEXT_DIM),
                                 );
                                 if compact_button(ui, "−").clicked() {
-                                    viewer.zoom = (viewer.zoom / 1.15).clamp(0.5, 8.0);
+                                    zoom_about_center(
+                                        &mut viewer.zoom,
+                                        &mut viewer.pan,
+                                        1.0 / 1.15,
+                                    );
                                 }
                             });
                         });
@@ -1924,17 +2145,66 @@ impl GalleryApp {
                         paused,
                         ..
                     } => {
-                        let Some(texture) = texture.as_ref() else {
-                            paint_loading(ui, full, "Rendering image…");
+                        // Animated / single-frame GIFs carry their own native-size
+                        // texture; stills come from the full-resolution cache.
+                        let is_still = matches!(loaded, LoadedImage::Still);
+                        let own_texture = texture.as_ref();
+                        let stills = &self.stills;
+                        let ppp = ctx.pixels_per_point();
+                        let time = ctx.input(|input| input.time);
+                        if !is_still && own_texture.is_none() {
+                            paint_loading(ui, full, "Loading media…");
                             return;
-                        };
+                        }
 
                         let source_size = if viewer.source_size.0 > 0 {
                             Vec2::new(viewer.source_size.0 as f32, viewer.source_size.1 as f32)
-                        } else {
+                        } else if let Some(texture) = own_texture {
                             texture.size_vec2()
+                        } else {
+                            Vec2::ZERO
                         };
                         if viewer.vertical {
+                            let count = self.filtered.len();
+                            if count == 0 {
+                                return;
+                            }
+
+                            // Every item is drawn at the same column width; heights follow
+                            // each item's aspect ratio, so the width stays constant while
+                            // scrolling. Carousel units: an integer offset centers that item.
+                            let loaded_path = viewer.path.clone();
+                            let items = &self.items;
+                            let filtered = &self.filtered;
+                            let metas = &self.metas;
+                            // Real dimensions are known from the thumbnail pass, so the
+                            // layout is fixed before any full-resolution image arrives.
+                            let item_size = |index: usize| -> Option<Vec2> {
+                                let item = &items[filtered[index]];
+                                metas
+                                    .get(&item.path)
+                                    .and_then(|m| m.dimensions)
+                                    .map(|(w, h)| Vec2::new(w as f32, h as f32))
+                                    .or_else(|| (item.path == loaded_path).then_some(source_size))
+                                    .filter(|size| size.x > 0.0 && size.y > 0.0)
+                            };
+                            // Keep the width the current image had in the normal view.
+                            let cursor_index = self.cursor.min(count - 1);
+                            let column_ratio = *viewer.column_ratio.get_or_insert_with(|| {
+                                let size = item_size(cursor_index)
+                                    .unwrap_or(source_size)
+                                    .max(Vec2::splat(1.0));
+                                (fit_contain(content, size).width() / content.width().max(1.0))
+                                    .clamp(0.02, 1.0)
+                            });
+                            let column_base = content.width() * column_ratio;
+                            let height_for = |page: isize, zoom: f32| -> f32 {
+                                let width = column_base * zoom;
+                                item_size(wrap_index(page, count))
+                                    .map(|size| width * size.y / size.x)
+                                    .unwrap_or(width)
+                            };
+
                             let response = ui.interact(
                                 content,
                                 ui.id().with("viewer_carousel_surface"),
@@ -1942,93 +2212,134 @@ impl GalleryApp {
                             );
                             if response.hovered() {
                                 let wheel = ctx.input(|input| input.smooth_scroll_delta.y);
-                                let ctrl = ctx.input(|input| input.modifiers.ctrl);
-                                if ctrl && wheel.abs() > 0.01 {
-                                    viewer.zoom =
-                                        (viewer.zoom * (1.0 + wheel * 0.0016)).clamp(0.5, 8.0);
+                                // egui turns Ctrl+wheel (and pinch) into `zoom_delta`
+                                // and reports no scroll for it.
+                                let zoom_factor = ctx.input(|input| input.zoom_delta());
+                                if (zoom_factor - 1.0).abs() > 1e-4 {
+                                    // Zoom around the mouse: keep the content point under
+                                    // the cursor fixed, horizontally and vertically.
+                                    let old_zoom = viewer.zoom;
+                                    let new_zoom =
+                                        (old_zoom * zoom_factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                                    let anchor = response.hover_pos().unwrap_or(content.center());
+                                    let dy = anchor.y - content.center().y;
+                                    let under_cursor =
+                                        carousel_shift(viewer.carousel_offset, dy, &|page| {
+                                            height_for(page, old_zoom)
+                                        });
+                                    let new_offset = carousel_shift(under_cursor, -dy, &|page| {
+                                        height_for(page, new_zoom)
+                                    });
+                                    viewer.carousel_target += new_offset - viewer.carousel_offset;
+                                    viewer.carousel_offset = new_offset;
+                                    let k = new_zoom / old_zoom;
+                                    let ax = anchor.x - content.center().x;
+                                    viewer.pan.x = ax - (ax - viewer.pan.x) * k;
+                                    viewer.zoom = new_zoom;
                                 } else if wheel.abs() > 0.01 {
-                                    viewer.carousel_target -= wheel * 0.004;
-                                    ctx.request_repaint();
+                                    viewer.scroll_px -= wheel;
                                 }
                                 if response.dragged() {
                                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                                    if viewer.zoom > 1.001 {
-                                        viewer.pan += response.drag_delta();
-                                    } else {
-                                        viewer.carousel_target -=
-                                            response.drag_delta().y / content.height().max(1.0);
-                                    }
-                                    ctx.request_repaint();
+                                    let delta = response.drag_delta();
+                                    viewer.pan.x += delta.x;
+                                    viewer.scroll_px -= delta.y;
                                 }
                             }
+                            viewer.pan.y = 0.0;
 
-                            let count = self.filtered.len();
-                            if count == 0 {
-                                return;
+                            let zoom = viewer.zoom;
+                            let column_width = column_base * zoom;
+                            let height_at = |page: isize| height_for(page, zoom);
+                            if viewer.scroll_px != 0.0 {
+                                viewer.carousel_target = carousel_shift(
+                                    viewer.carousel_target,
+                                    viewer.scroll_px,
+                                    &height_at,
+                                );
+                                viewer.scroll_px = 0.0;
+                                ctx.request_repaint();
                             }
-                            let stride = content.height();
+
                             let offset = viewer.carousel_offset;
                             let base_page = offset.floor() as isize;
                             let frac = offset - base_page as f32;
-                            for rel in -1isize..=2 {
-                                let page_rect = Rect::from_min_size(
-                                    Pos2::new(
-                                        content.left(),
-                                        content.top() + (rel as f32 - frac) * stride,
-                                    ),
-                                    content.size(),
+                            let base_height = height_at(base_page);
+                            let unit_px =
+                                (base_height * 0.5 + VERTICAL_GAP + height_at(base_page + 1) * 0.5)
+                                    .max(1.0);
+
+                            // Lay out items outward from the anchor item until off-screen.
+                            let center_x = content.center().x + viewer.pan.x;
+                            let base_center_y = content.center().y - frac * unit_px;
+                            let mut layout =
+                                vec![(base_page, base_center_y - base_height * 0.5, base_height)];
+                            let mut top = base_center_y + base_height * 0.5 + VERTICAL_GAP;
+                            for rel in 1..=24isize {
+                                if top > content.bottom() {
+                                    break;
+                                }
+                                let height = height_at(base_page + rel);
+                                layout.push((base_page + rel, top, height));
+                                top += height + VERTICAL_GAP;
+                            }
+                            let mut bottom = base_center_y - base_height * 0.5 - VERTICAL_GAP;
+                            for rel in 1..=24isize {
+                                if bottom < content.top() {
+                                    break;
+                                }
+                                let height = height_at(base_page - rel);
+                                layout.push((base_page - rel, bottom - height, height));
+                                bottom -= height + VERTICAL_GAP;
+                            }
+
+                            let page_painter = painter.with_clip_rect(content);
+                            let mut visible_paths = Vec::new();
+                            let mut svg_wanted = Vec::new();
+                            for (page, item_top, height) in layout {
+                                let index = wrap_index(page, count);
+                                let item = &items[filtered[index]];
+                                let item_rect = Rect::from_min_size(
+                                    Pos2::new(center_x - column_width * 0.5, item_top),
+                                    Vec2::new(column_width, height),
                                 );
-                                let page_clip = page_rect.intersect(content);
-                                if !page_clip.is_positive() {
+                                let visible = item_rect.intersect(content);
+                                if !visible.is_positive() {
                                     continue;
                                 }
 
-                                let index = wrap_index(base_page + rel, count);
-                                let item = &self.items[self.filtered[index]];
-                                let entry = self.previews.get(&item.path);
-                                let preview = entry.map(|entry| &entry.texture);
-                                let same_as_loaded_state = item.path == viewer.path;
-                                let display_texture =
-                                    preview.or_else(|| same_as_loaded_state.then_some(texture));
-                                let page_size = entry
-                                    .map(|entry| entry.source_size)
-                                    .map(|(w, h)| Vec2::new(w as f32, h as f32))
-                                    .or_else(|| same_as_loaded_state.then_some(source_size));
-
-                                let page_painter = painter.with_clip_rect(page_clip);
-                                page_painter.rect_filled(page_clip, CornerRadius::ZERO, theme::BG);
-
-                                if let (Some(display_texture), Some(page_size)) =
-                                    (display_texture, page_size)
-                                {
-                                    let base = fit_contain(page_rect, page_size);
-                                    let display_size = base.size() * viewer.zoom;
-                                    let center = page_rect.center() + viewer.pan;
-                                    let image_rect = Rect::from_center_size(center, display_size);
-                                    let visible = image_rect.intersect(page_clip);
-                                    if visible.is_positive() {
-                                        paint_checkerboard(&page_painter, visible);
-                                        let uv =
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                                        page_painter.image(
-                                            display_texture.id(),
-                                            image_rect,
-                                            uv,
-                                            Color32::WHITE,
-                                        );
-                                    }
-                                } else {
-                                    page_painter.text(
-                                        page_rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        "Loading…",
-                                        FontId::proportional(13.0),
-                                        theme::TEXT_FAINT,
+                                visible_paths.push(item.path.clone());
+                                if item.kind == MediaKind::Svg {
+                                    svg_wanted.push((
+                                        item.path.clone(),
+                                        (item_rect.width().max(item_rect.height()) * ppp).ceil()
+                                            as u32,
+                                    ));
+                                }
+                                let animated_own = (!is_still && item.path == loaded_path)
+                                    .then_some(own_texture)
+                                    .flatten();
+                                if let Some(texture) = animated_own {
+                                    paint_checkerboard(&page_painter, visible);
+                                    page_painter.image(
+                                        texture.id(),
+                                        item_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
                                     );
+                                } else {
+                                    let still = stills.get(&item.path).map(|entry| &entry.state);
+                                    paint_still(&page_painter, item_rect, still, content, time);
                                 }
 
                                 if item.kind == MediaKind::Video {
-                                    let center = page_rect.center();
+                                    let center = visible.center();
+                                    if !matches!(
+                                        stills.get(&item.path).map(|entry| &entry.state),
+                                        Some(DetailState::Ready(_))
+                                    ) {
+                                        continue;
+                                    }
                                     page_painter.circle_filled(
                                         center,
                                         26.0,
@@ -2043,10 +2354,22 @@ impl GalleryApp {
                                     );
                                 }
                             }
+                            self.vertical_visible = visible_paths;
+                            for (path, side) in svg_wanted {
+                                self.svg_wanted.insert(path, side);
+                            }
+                            if stills
+                                .values()
+                                .any(|entry| matches!(entry.state, DetailState::Loading(_)))
+                            {
+                                ctx.request_repaint_after(Duration::from_millis(33));
+                            }
                         } else {
-                            let detail = &viewer.detail;
+                            if source_size.x <= 0.0 || source_size.y <= 0.0 {
+                                paint_loading(ui, full, "Loading image…");
+                                return;
+                            }
                             let base = fit_contain(content, source_size);
-                            let display_size = base.size() * viewer.zoom;
 
                             let response = ui.interact(
                                 content,
@@ -2056,9 +2379,21 @@ impl GalleryApp {
 
                             if response.hovered() {
                                 let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
+                                let mut factor = ctx.input(|input| input.zoom_delta());
                                 if scroll.abs() > 0.01 {
-                                    viewer.zoom =
-                                        (viewer.zoom * (1.0 + scroll * 0.0016)).clamp(0.5, 8.0);
+                                    factor *= 1.0 + scroll * 0.0016;
+                                }
+                                if (factor - 1.0).abs() > 1e-4 {
+                                    // Zoom around the mouse: the image point under the
+                                    // cursor stays put.
+                                    let old_zoom = viewer.zoom;
+                                    let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                                    if let Some(anchor) = response.hover_pos() {
+                                        let k = new_zoom / old_zoom;
+                                        let a = anchor - content.center();
+                                        viewer.pan = a - (a - viewer.pan) * k;
+                                    }
+                                    viewer.zoom = new_zoom;
                                 }
                                 if response.dragged() {
                                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -2072,15 +2407,15 @@ impl GalleryApp {
                                 viewer.pan = Vec2::ZERO;
                             }
 
-                            if viewer.zoom <= 1.001 {
-                                viewer.pan = Vec2::ZERO;
-                            }
+                            let display_size = base.size() * viewer.zoom;
 
+                            // Pan freely while the image overflows (with a little slack past
+                            // the edge); the bound shrinks smoothly to zero as it comes to
+                            // fit, so zooming out recenters without a snap.
+                            let overflow = (display_size - content.size()).max(Vec2::ZERO);
                             let max_pan = Vec2::new(
-                                ((display_size.x - content.width()).max(0.0) * 0.5 + 72.0)
-                                    .min(display_size.x),
-                                ((display_size.y - content.height()).max(0.0) * 0.5 + 72.0)
-                                    .min(display_size.y),
+                                overflow.x * 0.5 + overflow.x.min(72.0),
+                                overflow.y * 0.5 + overflow.y.min(72.0),
                             );
                             viewer.pan.x = viewer.pan.x.clamp(-max_pan.x, max_pan.x);
                             viewer.pan.y = viewer.pan.y.clamp(-max_pan.y, max_pan.y);
@@ -2088,8 +2423,28 @@ impl GalleryApp {
                                 Rect::from_center_size(content.center() + viewer.pan, display_size);
                             let visible = image_rect.intersect(content);
                             if visible.is_positive() {
-                                paint_checkerboard(&painter, visible);
-                                paint_image_content(&painter, image_rect, texture, detail, content);
+                                if let (false, Some(texture)) = (is_still, own_texture) {
+                                    paint_checkerboard(&painter, visible);
+                                    painter.image(
+                                        texture.id(),
+                                        image_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    let still = stills.get(&viewer.path).map(|entry| &entry.state);
+                                    paint_still(&painter, image_rect, still, content, time);
+                                    if still.is_none()
+                                        || matches!(still, Some(DetailState::Loading(_)))
+                                    {
+                                        ctx.request_repaint_after(Duration::from_millis(33));
+                                    }
+                                }
+                                if viewer.kind == MediaKind::Svg {
+                                    let side =
+                                        (display_size.x.max(display_size.y) * ppp).ceil() as u32;
+                                    self.svg_wanted.insert(viewer.path.clone(), side);
+                                }
                                 painter.rect_stroke(
                                     image_rect,
                                     CornerRadius::ZERO,
@@ -2371,11 +2726,11 @@ impl GalleryApp {
 impl eframe::App for GalleryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_drop(ctx);
+        self.poll_scan(ctx);
         self.poll_workers(ctx);
         self.handle_shortcuts(ctx);
         self.update_viewer_state(ctx);
         self.update_vertical_navigation(ctx);
-        self.ensure_vertical_previews();
 
         if self.viewer.is_some() {
             self.ui_viewer(ctx);
@@ -2388,6 +2743,7 @@ impl eframe::App for GalleryApp {
         self.ui_help(ctx);
         self.ui_toast(ctx);
         self.ui_drop_overlay(ctx);
+        self.ensure_stills();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2703,32 +3059,77 @@ fn fit_contain(content: Rect, size: Vec2) -> Rect {
     Rect::from_center_size(content.center(), size * scale)
 }
 
-fn paint_image_content(
+fn still_view_state() -> ViewState {
+    ViewState::Image {
+        loaded: LoadedImage::Still,
+        texture: None,
+        frame_index: 0,
+        frame_started: Instant::now(),
+        paused: false,
+        texture_frame: 0,
+    }
+}
+
+/// Draws a full-resolution still into `image_rect`. Until it is ready, shows an
+/// empty box of the exact final size with a spinner; nothing lower-res is drawn.
+fn paint_still(
     painter: &egui::Painter,
     image_rect: Rect,
-    preview: &TextureHandle,
-    detail: &DetailState,
+    still: Option<&DetailState>,
     clip: Rect,
+    time: f64,
 ) {
-    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    if let DetailState::Ready(detail) = detail {
-        let scale_x = image_rect.width() / detail.width.max(1) as f32;
-        let scale_y = image_rect.height() / detail.height.max(1) as f32;
-        for tile in &detail.tiles {
-            let tile_rect = Rect::from_min_size(
-                Pos2::new(
-                    image_rect.left() + tile.x as f32 * scale_x,
-                    image_rect.top() + tile.y as f32 * scale_y,
-                ),
-                Vec2::new(tile.width as f32 * scale_x, tile.height as f32 * scale_y),
-            );
-            if tile_rect.intersects(clip) {
-                painter.image(tile.texture.id(), tile_rect, uv, Color32::WHITE);
+    let visible = image_rect.intersect(clip);
+    if !visible.is_positive() {
+        return;
+    }
+    match still {
+        Some(DetailState::Ready(detail)) => {
+            paint_checkerboard(painter, visible);
+            let scale_x = image_rect.width() / detail.width.max(1) as f32;
+            let scale_y = image_rect.height() / detail.height.max(1) as f32;
+            for tile in &detail.tiles {
+                let tile_rect = Rect::from_min_size(
+                    Pos2::new(
+                        image_rect.left() + tile.x as f32 * scale_x,
+                        image_rect.top() + tile.y as f32 * scale_y,
+                    ),
+                    Vec2::new(tile.width as f32 * scale_x, tile.height as f32 * scale_y),
+                );
+                if tile_rect.intersects(clip) {
+                    painter.image(tile.texture.id(), tile_rect, tile.uv, Color32::WHITE);
+                }
             }
         }
-    } else {
-        painter.image(preview.id(), image_rect, uv, Color32::WHITE);
+        Some(DetailState::Failed) => {
+            painter.rect_filled(visible, CornerRadius::ZERO, theme::CARD);
+            painter.text(
+                visible.center(),
+                Align2::CENTER_CENTER,
+                "Could not load this image",
+                FontId::proportional(12.0),
+                theme::DANGER,
+            );
+        }
+        Some(DetailState::Loading(_)) | None => {
+            painter.rect_filled(visible, CornerRadius::ZERO, theme::CARD);
+            paint_spinner(painter, visible.center(), 14.0, time);
+        }
     }
+}
+
+fn paint_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f64) {
+    let start = (time * 4.0) as f32;
+    let points: Vec<Pos2> = (0..=24)
+        .map(|i| {
+            let angle = start + i as f32 / 24.0 * std::f32::consts::TAU * 0.75;
+            center + radius * Vec2::new(angle.cos(), angle.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        points,
+        Stroke::new(2.5_f32, theme::TEXT_FAINT),
+    ));
 }
 
 fn paint_checkerboard(painter: &egui::Painter, rect: Rect) {
@@ -2971,4 +3372,33 @@ fn clear_search_response(ui: &mut egui::Ui) -> Option<bool> {
         }
     });
     clear
+}
+
+#[cfg(test)]
+mod carousel_tests {
+    use super::{carousel_shift, VERTICAL_GAP};
+
+    // Alternating short (300px) and very tall (30000px) items.
+    fn height(page: isize) -> f32 {
+        if page.rem_euclid(2) == 0 {
+            300.0
+        } else {
+            30000.0
+        }
+    }
+
+    #[test]
+    fn shift_is_exact_across_mixed_heights() {
+        // From the center of a short item, scrolling 600px must land 600px later,
+        // not a whole "unit" of the next, much taller item.
+        let moved = carousel_shift(0.0, 600.0, &height);
+        let segment = 150.0 + VERTICAL_GAP + 15000.0;
+        assert!((moved - 600.0 / segment).abs() < 1e-4, "moved {moved}");
+        // Crossing several items forward and back returns to the start.
+        for start in [0.0f32, 0.3, 1.7, -2.4] {
+            let there = carousel_shift(start, 45000.0, &height);
+            let back = carousel_shift(there, -45000.0, &height);
+            assert!((back - start).abs() < 1e-3, "{start} -> {there} -> {back}");
+        }
+    }
 }

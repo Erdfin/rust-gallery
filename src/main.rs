@@ -5,6 +5,7 @@ mod audio;
 mod loader;
 mod media;
 mod theme;
+mod thumb_cache;
 mod video;
 mod widgets;
 
